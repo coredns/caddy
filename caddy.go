@@ -694,41 +694,52 @@ func startServers(serverList []Server, inst *Instance, restartFds map[string][]r
 	// used to track termination of servers
 	stopWg := &sync.WaitGroup{}
 
-	for _, s := range serverList {
-		var (
-			ln  net.Listener
-			pc  net.PacketConn
-			err error
-		)
+	// Keep new sockets separate from any listeners already saved on the instance.
+	pending := make([]ServerListener, len(serverList))
+	defer func() {
+		for _, srv := range pending {
+			if srv.listener != nil {
+				srv.listener.Close()
+			}
+			if srv.packet != nil {
+				srv.packet.Close()
+			}
+		}
+	}()
 
-		// if performing an upgrade, obtain listener file descriptors
-		// from parent process
-		if IsUpgrade() {
+	for i, s := range serverList {
+		srv := &pending[i]
+		srv.server = s
+		var err error
+
+		// Consume inherited descriptors on upgrade, not on subsequent
+		// in-process restarts where those descriptor numbers may be stale.
+		if restartFds == nil && IsUpgrade() {
 			if gs, ok := s.(GracefulServer); ok {
 				addr := gs.Address()
 				if fdIndex, ok := loadedGob.ListenerFds["tcp"+addr]; ok {
 					file := os.NewFile(fdIndex, "")
-					ln, err = net.FileListener(file)
+					srv.listener, err = net.FileListener(file)
+					closeErr := file.Close()
 					if err != nil {
 						return fmt.Errorf("making listener from file: %v", err)
 					}
-					err = file.Close()
-					if err != nil {
-						return fmt.Errorf("closing copy of listener file: %v", err)
+					if closeErr != nil {
+						return fmt.Errorf("closing copy of listener file: %v", closeErr)
 					}
 				}
 				if fdIndex, ok := loadedGob.ListenerFds["udp"+addr]; ok {
 					file := os.NewFile(fdIndex, "")
-					pc, err = net.FilePacketConn(file)
+					srv.packet, err = net.FilePacketConn(file)
+					closeErr := file.Close()
 					if err != nil {
 						return fmt.Errorf("making packet connection from file: %v", err)
 					}
-					err = file.Close()
-					if err != nil {
-						return fmt.Errorf("closing copy of packet connection file: %v", err)
+					if closeErr != nil {
+						return fmt.Errorf("closing copy of packet connection file: %v", closeErr)
 					}
 				}
-				ln = gs.WrapListener(ln)
+				srv.listener = gs.WrapListener(srv.listener)
 			}
 		}
 
@@ -752,13 +763,13 @@ func startServers(serverList []Server, inst *Instance, restartFds map[string][]r
 					if err != nil {
 						return fmt.Errorf("getting old listener file: %v", err)
 					}
-					ln, err = net.FileListener(file)
+					srv.listener, err = net.FileListener(file)
+					closeErr := file.Close()
 					if err != nil {
 						return fmt.Errorf("getting file listener: %v", err)
 					}
-					err = file.Close()
-					if err != nil {
-						return fmt.Errorf("closing copy of listener file: %v", err)
+					if closeErr != nil {
+						return fmt.Errorf("closing copy of listener file: %v", closeErr)
 					}
 				}
 				// packetconn
@@ -767,34 +778,34 @@ func startServers(serverList []Server, inst *Instance, restartFds map[string][]r
 					if err != nil {
 						return fmt.Errorf("getting old packet file: %v", err)
 					}
-					pc, err = net.FilePacketConn(file)
+					srv.packet, err = net.FilePacketConn(file)
+					closeErr := file.Close()
 					if err != nil {
 						return fmt.Errorf("getting file packet connection: %v", err)
 					}
-					err = file.Close()
-					if err != nil {
-						return fmt.Errorf("close copy of packet file: %v", err)
+					if closeErr != nil {
+						return fmt.Errorf("close copy of packet file: %v", closeErr)
 					}
 				}
-				ln = gs.WrapListener(ln)
+				srv.listener = gs.WrapListener(srv.listener)
 			}
 		}
 
-		if ln == nil {
-			ln, err = s.Listen()
+		if srv.listener == nil {
+			srv.listener, err = s.Listen()
 			if err != nil {
 				return fmt.Errorf("Listen: %v", err)
 			}
 		}
-		if pc == nil {
-			pc, err = s.ListenPacket()
+		if srv.packet == nil {
+			srv.packet, err = s.ListenPacket()
 			if err != nil {
 				return fmt.Errorf("ListenPacket: %v", err)
 			}
 		}
-
-		inst.servers = append(inst.servers, ServerListener{server: s, listener: ln, packet: pc})
 	}
+	inst.servers = append(inst.servers, pending...)
+	pending = nil // Serve and ServePacket take ownership from here.
 
 	for _, s := range inst.servers {
 		inst.wg.Add(2)
